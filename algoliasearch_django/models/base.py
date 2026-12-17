@@ -1,11 +1,28 @@
+import calendar
+import datetime
+import decimal
+import json
 import logging
 
-from algoliasearch.exceptions import AlgoliaException
+from algoliasearch.http.exceptions import AlgoliaException
 
 from ..settings import DEBUG
 
 
 logger = logging.getLogger(__name__)
+
+
+class RecordEncoder(json.JSONEncoder):
+    """Preserve v3 record values for existing search indexes."""
+
+    def default(self, obj):
+        if isinstance(obj, decimal.Decimal):
+            return float(obj)
+        if isinstance(obj, datetime.datetime):
+            return calendar.timegm(obj.utctimetuple())
+        if type(obj).__str__ is not object.__str__:
+            return str(obj)
+        return super().default(obj)
 
 
 class AlgoliaIndexError(Exception):
@@ -52,7 +69,7 @@ class BaseAlgoliaIndex:
         else:
             raise AlgoliaIndexError('Fields must be a str, list, tuple or set')
 
-    def _init_index(self, client, settings):
+    def _init_index(self, settings):
 
         tmp_index_name = '{index_name}_tmp'.format(index_name=self.index_name)
 
@@ -69,8 +86,7 @@ class BaseAlgoliaIndex:
                 index_suffix=settings['INDEX_SUFFIX']
             )
 
-        self.__index = client.init_index(self.index_name)
-        self.__tmp_index = client.init_index(tmp_index_name)
+        self.tmp_index_name = tmp_index_name
 
     @staticmethod
     def _validate_geolocation(geolocation):
@@ -126,6 +142,11 @@ class BaseAlgoliaIndex:
 
         return tmp
 
+    def get_serialized_record(self, instance, update_fields=None):
+        """Return the JSON-compatible record sent to Algolia."""
+        record = self.get_raw_record(instance, update_fields=update_fields)
+        return json.loads(json.dumps(record, cls=RecordEncoder))
+
     def _has_should_index(self):
         """Return True if this AlgoliaIndex has a should_index method or attribute"""
         return self.should_index is not None
@@ -157,13 +178,13 @@ class BaseAlgoliaIndex:
             return
 
         try:
+            obj = self.get_serialized_record(instance, update_fields)
             if update_fields:
-                obj = self.get_raw_record(instance,
-                                          update_fields=update_fields)
-                result = self.__index.partial_update_object(obj)
+                result = self.__client.partial_update_object(
+                    self.index_name, str(obj['objectID']), obj, create_if_not_exists=False
+                )
             else:
-                obj = self.get_raw_record(instance)
-                result = self.__index.save_object(obj)
+                result = self.__client.save_object(self.index_name, obj)
             logger.info('SAVE %s FROM %s', obj['objectID'], instance._meta.label)
             return result
         except AlgoliaException as e:
@@ -177,7 +198,7 @@ class BaseAlgoliaIndex:
         """Deletes the record."""
         objectID = self.objectID(instance)
         try:
-            self.__index.delete_object(objectID)
+            self.__client.delete_object(self.index_name, str(objectID))
             logger.info('DELETE %s FROM %s', objectID, instance._meta.label)
         except AlgoliaException as e:
             if DEBUG:
@@ -205,19 +226,15 @@ class BaseAlgoliaIndex:
             if name:
                 tmp[name] = value
 
-        batch = []
-        objectsIDs = qs.only(self.custom_objectID).values_list(
+        values = json.loads(json.dumps(tmp, cls=RecordEncoder))
+        object_ids = qs.only(self.custom_objectID).values_list(
             self.custom_objectID, flat=True)
-        for elt in objectsIDs:
-            tmp['objectID'] = elt
-            batch.append(dict(tmp))
-
-            if len(batch) >= batch_size:
-                self.__index.partial_update_objects(batch)
-                batch = []
-
-        if len(batch) > 0:
-            self.__index.partial_update_objects(batch)
+        self.__client.partial_update_objects(
+            self.index_name,
+            ({**values, 'objectID': object_id} for object_id in object_ids),
+            create_if_not_exists=False,
+            batch_size=batch_size,
+        )
 
     def raw_search(self, query='', request_options=None):
         """Performs a search query and returns the parsed JSON."""
@@ -225,7 +242,9 @@ class BaseAlgoliaIndex:
             request_options = {}
 
         try:
-            return self.__index.search(query, request_options=request_options)
+            return self.__client.search_single_index(
+                self.index_name, {**request_options, 'query': query}
+            ).to_dict()
         except AlgoliaException as e:
             if DEBUG:
                 raise e
@@ -236,7 +255,7 @@ class BaseAlgoliaIndex:
         """Returns the settings of the index."""
         try:
             logger.info('GET SETTINGS ON %s', self.index_name)
-            return self.__index.get_settings()
+            return self.__client.get_settings(self.index_name).to_dict()
         except AlgoliaException as e:
             if DEBUG:
                 raise e
@@ -250,7 +269,7 @@ class BaseAlgoliaIndex:
             return
 
         try:
-            self.__index.set_settings(self.settings)
+            self.__client.set_settings(self.index_name, self.settings)
             logger.info('APPLY SETTINGS ON %s', self.index_name)
         except AlgoliaException as e:
             if DEBUG:
@@ -262,7 +281,7 @@ class BaseAlgoliaIndex:
     def clear_objects(self):
         """Clears the index."""
         try:
-            self.__index.clear_objects()
+            self.__client.clear_objects(self.index_name)
             logger.info('CLEAR INDEX %s', self.index_name)
         except AlgoliaException as e:
             if DEBUG:
@@ -272,7 +291,7 @@ class BaseAlgoliaIndex:
 
     def wait_task(self, task_id):
         try:
-            self.__index.wait_task(task_id)
+            self.__client.wait_for_task(self.index_name, task_id)
             logger.info('WAIT TASK %s', self.index_name)
         except AlgoliaException as e:
             if DEBUG:
@@ -288,100 +307,52 @@ class BaseAlgoliaIndex:
         a method `get_queryset` in your subclass. This can be used to optimize
         the performance (for example with select_related or prefetch_related).
         """
-        should_keep_synonyms = False
-        should_keep_rules = False
+        client = self.__client
+        tmp = self.tmp_index_name
+        rules = []
+        synonyms = []
         try:
-            if not self.settings:
-                self.settings = self.get_settings()
-                logger.debug('Got settings for index %s: %s', self.index_name, self.settings)
-            else:
-                logger.debug("index %s already has settings: %s", self.index_name, self.settings)
-        except AlgoliaException as e:
-            if any("Index does not exist" in arg for arg in e.args):
-                pass  # Expected, let's clear and recreate from scratch
-            else:
-                raise e  # Unexpected error while getting settings
-        try:
-            if self.settings:
-                replicas = self.settings.get('replicas', None)
-                slaves = self.settings.get('slaves', None)
+            if client.index_exists(self.index_name):
+                if not self.settings:
+                    self.settings = client.get_settings(self.index_name).to_dict()
+                client.browse_rules(self.index_name, lambda page: rules.extend(page.hits))
+                client.browse_synonyms(self.index_name, lambda page: synonyms.extend(page.hits))
 
-                should_keep_replicas = replicas is not None
-                should_keep_slaves = slaves is not None
+            # A replica cannot belong to both the live and temporary index.
+            settings = self.settings.copy()
+            for key in ('replicas', 'slaves'):
+                if key in settings:
+                    settings[key] = []
+            if settings:
+                response = client.set_settings(tmp, settings)
+                client.wait_for_task(tmp, response.task_id)
 
-                if should_keep_replicas:
-                    self.settings['replicas'] = []
-                    logger.debug("REMOVE REPLICAS FROM SETTINGS")
-                if should_keep_slaves:
-                    self.settings['slaves'] = []
-                    logger.debug("REMOVE SLAVES FROM SETTINGS")
+            response = client.clear_objects(tmp)
+            client.wait_for_task(tmp, response.task_id)
+            records = (
+                self.get_serialized_record(instance)
+                for instance in self.get_queryset() if self._should_index(instance)
+            )
+            batches = client.save_objects(
+                tmp, records, batch_size=batch_size, wait_for_tasks=True
+            )
+            counts = sum(len(batch.object_ids) for batch in batches)
 
-                response = self.__tmp_index.set_settings(self.settings.copy())
-                response.wait()
-                logger.debug('APPLY SETTINGS ON %s_tmp', self.index_name)
-            rules = []
-            synonyms = []
-            for r in self.__index.browse_rules():
-                rules.append(r)
-            for s in self.__index.browse_synonyms():
-                synonyms.append(s)
-            if len(rules):
-                logger.debug('Got rules for index %s: %s', self.index_name, rules)
-                should_keep_rules = True
-            if len(synonyms):
-                logger.debug('Got synonyms for index %s: %s', self.index_name, rules)
-                should_keep_synonyms = True
+            response = client.operation_index(tmp, {
+                'operation': 'move', 'destination': self.index_name
+            })
+            client.wait_for_task(tmp, response.task_id)
+            logger.info('MOVE INDEX %s TO %s', tmp, self.index_name)
 
-            self.__tmp_index.clear_objects()
-            logger.debug('CLEAR INDEX %s_tmp', self.index_name)
-
-            counts = 0
-            batch = []
-
-            for instance in self.get_queryset():
-                if not self._should_index(instance):
-                    continue  # should not index
-
-                batch.append(self.get_raw_record(instance))
-                if len(batch) >= batch_size:
-                    self.__tmp_index.save_objects(batch)
-                    logger.info('SAVE %d OBJECTS TO %s_tmp', len(batch),
-                                self.index_name)
-                    batch = []
-                counts += 1
-            if len(batch) > 0:
-                self.__tmp_index.save_objects(batch)
-                logger.info('SAVE %d OBJECTS TO %s_tmp', len(batch),
-                            self.index_name)
-
-            self.__client.move_index(self.__tmp_index.name,
-                                     self.__index.name)
-            logger.info('MOVE INDEX %s_tmp TO %s', self.index_name,
-                        self.index_name)
-
-            if self.settings:
-                if should_keep_replicas:
-                    self.settings['replicas'] = replicas
-                    logger.debug("RESTORE REPLICAS")
-                if should_keep_slaves:
-                    self.settings['slaves'] = slaves
-                    logger.debug("RESTORE SLAVES")
-                if should_keep_replicas or should_keep_slaves:
-                    self.__index.set_settings(self.settings)
-                if should_keep_rules:
-                    response = self.__index.save_rules(
-                            rules,
-                            {"forwardToReplicas": True},
-                        )
-                    response.wait()
-                    logger.info("Saved rules for index %s with response: {}".format(response), self.index_name)
-                if should_keep_synonyms:
-                    response = self.__index.save_synonyms(
-                            synonyms,
-                            {"forwardToReplicas": True},
-                        )
-                    response.wait()
-                    logger.info("Saved synonyms for index %s with response: {}".format(response), self.index_name)
+            if settings != self.settings:
+                response = client.set_settings(self.index_name, self.settings)
+                client.wait_for_task(self.index_name, response.task_id)
+            if rules:
+                response = client.save_rules(self.index_name, rules, forward_to_replicas=True)
+                client.wait_for_task(self.index_name, response.task_id)
+            if synonyms:
+                response = client.save_synonyms(self.index_name, synonyms, forward_to_replicas=True)
+                client.wait_for_task(self.index_name, response.task_id)
             return counts
         except AlgoliaException as e:
             if DEBUG:

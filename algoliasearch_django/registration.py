@@ -2,13 +2,11 @@ import logging
 
 from django.db.models.signals import post_save
 from django.db.models.signals import pre_delete
-from algoliasearch.search_client import SearchClient, SearchConfig
+from algoliasearch.search.client import SearchClientSync
 
 from .models import AlgoliaIndex, Aggregator
 from .settings import SETTINGS
 from .version import VERSION
-from algoliasearch.version import VERSION as CLIENT_VERSION
-from platform import python_version
 from django import get_version as django_version
 
 logger = logging.getLogger(__name__)
@@ -39,10 +37,9 @@ class AlgoliaEngine:
         self.__registered_models = {}
         self.__registered_adapters = []
 
-        config = SearchConfig(app_id, api_key)
-        config.headers['User-Agent'] = 'Algolia for Python (%s); Python (%s); Algolia for Django (%s); Django (%s)' \
-                                       % (CLIENT_VERSION, python_version(), VERSION, django_version)
-        self.client = SearchClient.create_with_config(config)
+        self.client = SearchClientSync(app_id, api_key)
+        self.client.add_user_agent('Algolia for Django', VERSION)
+        self.client.add_user_agent('Django', django_version())
 
     def is_registered(self, model):
         """Checks whether the given models is registered with Algolia engine"""

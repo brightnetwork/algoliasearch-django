@@ -73,7 +73,7 @@ This package lets you easily integrate the Algolia Search API to your [Django](h
 
 You might be interested in this sample Django application providing a typeahead.js based auto-completion and Google-like instant search: [algoliasearch-django-example](https://github.com/algolia/algoliasearch-django-example)
 
-Compatible with **Python 3.5+** and **Django 2.2+**
+Compatible with **Python 3.8.1+** and **Django 3.2+**. Version 4 uses the Algolia Python v4 SDK. Direct calls through `algolia_engine.client` take the index name as an argument.
 
 ## Install
 

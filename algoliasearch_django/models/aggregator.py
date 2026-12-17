@@ -26,7 +26,7 @@ class Aggregator(BaseAlgoliaIndex):
         if not self.index_name:
             self.index_name = type(self).__name__
 
-        self._init_index(client, settings)
+        self._init_index(settings)
 
         super().__init__(client, settings)
 
