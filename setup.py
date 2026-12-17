@@ -21,9 +21,10 @@ exec(open(path_version).read())
 setup(
     name='brightnetwork-algoliasearch-django',
     version=VERSION,
+    python_requires='>=3.8.1',
     license='MIT License',
     packages=find_packages(exclude=['tests']),
-    install_requires=['django>=3.2', 'algoliasearch>=3.0,<4.0'],
+    install_requires=['django>=3.2', 'algoliasearch>=4.53.1,<5.0'],
     description='Algolia Search integration for Django',
     long_description=README,
     long_description_content_type="text/markdown",

@@ -1,6 +1,9 @@
 
 CHANGELOG
 
+4.0.0
+  * [CHANGE] Use the synchronous Algolia Python v4 client.
+
 2023-03-13 3.0.0
   * [CHANGE] Update to algoliasearch-client-python v3
 

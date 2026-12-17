@@ -1,4 +1,10 @@
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
 from unittest.mock import patch, call, MagicMock
+
+from algoliasearch.search.client import SearchClientSync
+from requests import Response
 
 from django.conf import settings
 from django.test import TestCase
@@ -88,7 +94,7 @@ class IndexTestCase(TestCase):
 
         with self.settings(ALGOLIA=algolia_settings):
             index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
-            self.client.init_index.assert_called_with('Website_tmp')
+            self.assertEqual(index.tmp_index_name, 'Website_tmp')
 
         self.client.reset_mock()
 
@@ -97,7 +103,7 @@ class IndexTestCase(TestCase):
 
         with self.settings(ALGOLIA=algolia_settings):
             index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
-            self.client.init_index.assert_called_with('prefix_Website_tmp')
+            self.assertEqual(index.tmp_index_name, 'prefix_Website_tmp')
 
         self.client.reset_mock()
 
@@ -107,7 +113,7 @@ class IndexTestCase(TestCase):
 
         with self.settings(ALGOLIA=algolia_settings):
             index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
-            self.client.init_index.assert_called_with('Website_tmp_suffix')
+            self.assertEqual(index.tmp_index_name, 'Website_tmp_suffix')
 
         self.client.reset_mock()
 
@@ -117,7 +123,7 @@ class IndexTestCase(TestCase):
 
         with self.settings(ALGOLIA=algolia_settings):
             index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
-            self.client.init_index.assert_called_with('prefix_Website_tmp_suffix')
+            self.assertEqual(index.tmp_index_name, 'prefix_Website_tmp_suffix')
 
     def test_reindex_with_replicas(self):
 
@@ -132,9 +138,9 @@ class IndexTestCase(TestCase):
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.reindex_all()
 
-        self.client.init_index().set_settings.assert_has_calls([
-            call({'replicas': []}),
-            call({'replicas': ['test_name_asc', 'test_name_desc']})
+        self.client.set_settings.assert_has_calls([
+            call(index.tmp_index_name, {'replicas': []}),
+            call(index.index_name, {'replicas': ['test_name_asc', 'test_name_desc']})
         ], any_order=True)
 
     @patch.object(algolia_engine, "save_record")
@@ -156,22 +162,28 @@ class IndexTestCase(TestCase):
             should_index = 'is_online'
 
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
-        index.reindex_all()
-
-        self.client.init_index().save_objects.assert_called_with([{'objectID': 1, 'url': 'https://algolia.com', 'name': 'Algolia', 'is_online': True}])
+        self.client.save_objects.return_value = [MagicMock(object_ids=['1'])]
+        self.assertEqual(index.reindex_all(batch_size=10), 1)
+        args, kwargs = self.client.save_objects.call_args
+        self.assertEqual(args[0], index.tmp_index_name)
+        self.assertEqual(list(args[1]), [{
+            'objectID': 1, 'url': 'https://algolia.com',
+            'name': 'Algolia', 'is_online': True,
+        }])
+        self.assertEqual(kwargs, {'batch_size': 10, 'wait_for_tasks': True})
 
     def test_reindex_no_settings(self):
         # Given an existing index defined without settings
         class WebsiteIndex(AlgoliaIndex):
             settings = None
 
-        mock_settings = MagicMock()
-        self.client.init_index.return_value.get_settings.return_value = mock_settings
+        mock_settings = {'hitsPerPage': 10}
+        self.client.get_settings.return_value.to_dict.return_value = mock_settings
 
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.reindex_all()
 
-        self.client.init_index().get_settings.assert_called_once()
+        self.client.get_settings.assert_called_once()
         self.assertEqual(mock_settings, index.settings)
 
     def test_reindex_with_settings(self):
@@ -202,7 +214,7 @@ class IndexTestCase(TestCase):
 
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.reindex_all()
-        self.client.init_index().set_settings.assert_called_with(index_settings)
+        self.client.set_settings.assert_called_with(index.index_name, index_settings)
 
     def test_reindex_with_rules(self):
         # Given an existing index defined with settings
@@ -223,16 +235,15 @@ class IndexTestCase(TestCase):
             }
         }]
 
-        self.client.init_index.return_value.browse_rules.return_value = rules
+        self.client.browse_rules.side_effect = lambda name, collect: collect(MagicMock(hits=rules))
 
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.reindex_all()
 
-        self.client.init_index().browse_rules.assert_called_once()
-        self.client.init_index().save_rules.assert_called_once_with(
-                rules,
-                {"forwardToReplicas": True},
-            )
+        self.client.browse_rules.assert_called_once()
+        self.client.save_rules.assert_called_once_with(
+            index.index_name, rules, forward_to_replicas=True
+        )
 
     def test_reindex_with_synonyms(self):
         # Given an existing index defined with settings
@@ -242,16 +253,15 @@ class IndexTestCase(TestCase):
         # Given some existing synonyms on the index
         synonyms = [{'objectID': 'street', 'type': 'altCorrection1', 'word': 'Street', 'corrections': ['St']}]
 
-        self.client.init_index.return_value.browse_synonyms.return_value = synonyms
+        self.client.browse_synonyms.side_effect = lambda name, collect: collect(MagicMock(hits=synonyms))
 
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.reindex_all()
 
-        self.client.init_index().browse_synonyms.assert_called_once()
-        self.client.init_index().save_synonyms.assert_called_once_with(
-                synonyms,
-                {"forwardToReplicas": True},
-            )
+        self.client.browse_synonyms.assert_called_once()
+        self.client.save_synonyms.assert_called_once_with(
+            index.index_name, synonyms, forward_to_replicas=True
+        )
 
     def test_custom_objectID(self):
         class UserIndex(AlgoliaIndex):
@@ -589,4 +599,52 @@ class IndexTestCase(TestCase):
         index = WebsiteIndex(Website, self.client, settings.ALGOLIA)
         index.save_record(website)
 
-        self.client.init_index().save_object.assert_called_with({'objectID': 1, 'url': 'https://algolia.com', 'name': 'Algolia', 'is_online': True})
+        self.client.save_object.assert_called_with(index.index_name, {'objectID': 1, 'url': 'https://algolia.com', 'name': 'Algolia', 'is_online': True})
+
+    def test_partial_update_does_not_create_missing_records(self):
+        index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
+        index.save_record(Website(pk=12, name='New'), update_fields=['name'])
+        self.client.partial_update_object.assert_called_once_with(
+            index.index_name, '12', {'objectID': 12, 'name': 'New'},
+            create_if_not_exists=False,
+        )
+
+    def test_serialized_record_preserves_timestamp_and_decimal(self):
+        index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
+        with patch.object(index, 'get_raw_record', return_value={
+            'created': datetime(2020, 1, 1, tzinfo=timezone.utc),
+            'values': [Decimal('1.25')],
+        }):
+            self.assertEqual(index.get_serialized_record(Website()), {
+                'created': 1577836800, 'values': [1.25],
+            })
+
+    def test_first_index_does_not_browse_missing_index(self):
+        self.client.index_exists.return_value = False
+        index = AlgoliaIndex(Website, self.client, settings.ALGOLIA)
+        self.assertEqual(index.reindex_all(), 0)
+        self.client.browse_rules.assert_not_called()
+        self.client.browse_synonyms.assert_not_called()
+        self.client.operation_index.assert_called_once_with(
+            index.tmp_index_name, {'operation': 'move', 'destination': index.index_name}
+        )
+        self.client.wait_for_task.assert_called_with(
+            index.tmp_index_name, self.client.operation_index.return_value.task_id
+        )
+
+    @patch('requests.Session.send')
+    def test_v4_search_preserves_custom_fields_and_parameters(self, send):
+        client = SearchClientSync('app', 'key')
+        index = AlgoliaIndex(Website, client, settings.ALGOLIA)
+        response = Response()
+        response.status_code = 200
+        response._content = b'{"hits":[{"objectID":"1","name":"Example"}],"nbHits":1}'
+        send.return_value = response
+
+        result = index.raw_search('Example', {'hitsPerPage': 2})
+
+        request = send.call_args[0][0]
+        self.assertEqual(json.loads(request.body), {'query': 'Example', 'hitsPerPage': 2})
+        self.assertIn('/indexes/{}/query'.format(index.index_name), request.url)
+        self.assertEqual(result['hits'], [{'objectID': '1', 'name': 'Example'}])
+        self.assertEqual(result['nbHits'], 1)
